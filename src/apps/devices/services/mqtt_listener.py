@@ -30,6 +30,7 @@ import signal
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 # Django setup - MUST be before importing models
@@ -509,6 +510,30 @@ class MQTTListener:
                     update_fields["rtc_drift_sec"] = int(payload["rtc_drift_sec"])
                 if "rtc_consecutive_drift_days" in payload:
                     update_fields["rtc_consecutive_drift_days"] = int(payload["rtc_consecutive_drift_days"])
+                if "entitlement_state" in payload:
+                    entitlement_state = str(payload["entitlement_state"])
+                    if entitlement_state in ("unknown", "active", "grace", "expired", "invalid_time", "no_token"):
+                        update_fields["entitlement_state"] = entitlement_state
+                # entitlement_version is the server policy version. Heartbeats report
+                # the device's last stored version, so do not let stale firmware
+                # overwrite the backend-controlled entitlement version.
+                if "entitlement_valid_until" in payload:
+                    valid_until = int(payload["entitlement_valid_until"])
+                    update_fields["entitlement_valid_until"] = (
+                        datetime.fromtimestamp(valid_until, tz=UTC) if valid_until > 0 else None
+                    )
+                if "entitlement_grace_until" in payload:
+                    grace_until = int(payload["entitlement_grace_until"])
+                    update_fields["entitlement_grace_until"] = (
+                        datetime.fromtimestamp(grace_until, tz=UTC) if grace_until > 0 else None
+                    )
+                if "entitlement_last_sync" in payload:
+                    last_sync = int(payload["entitlement_last_sync"])
+                    update_fields["entitlement_last_sync_at"] = (
+                        datetime.fromtimestamp(last_sync, tz=UTC) if last_sync > 0 else None
+                    )
+                if "entitlement_error" in payload:
+                    update_fields["entitlement_last_error"] = str(payload["entitlement_error"])[:120]
                 Device.objects.filter(device_id=device_id).update(**update_fields)
 
                 # Auto-resolve RTC alerts when device reports battery OK

@@ -8,6 +8,7 @@ from apps.devices.api.v1.serializers.device import (
     DeviceListSerializer,
     DeviceRingSerializer,
     DeviceSerializer,
+    DeviceSubscriptionEventSerializer,
 )
 from apps.devices.api.v1.serializers.firmware import (
     FirmwareVersionCreateSerializer,
@@ -32,6 +33,7 @@ __all__ = [
     "DeviceBulkOTASerializer",
     "DeviceClaimSerializer",
     "DeviceClaimResponseSerializer",
+    "DeviceSubscriptionEventSerializer",
     "ScheduleSerializer",
     "ScheduleUpdateSerializer",
     "FirmwareVersionSerializer",

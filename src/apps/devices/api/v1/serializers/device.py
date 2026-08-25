@@ -15,7 +15,7 @@ import os
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
 
-from apps.devices.models import Device, Schedule
+from apps.devices.models import Device, DeviceSubscriptionEvent, Schedule
 
 
 class DeviceAPIKeySerializer(serializers.ModelSerializer):
@@ -52,6 +52,7 @@ class DeviceCredentialsSerializer(serializers.ModelSerializer):
     mqtt_use_tls = serializers.SerializerMethodField()
     mqtt_password = serializers.SerializerMethodField()
     topics = serializers.SerializerMethodField()
+    entitlement = serializers.SerializerMethodField()
 
     class Meta:
         model = Device
@@ -67,6 +68,7 @@ class DeviceCredentialsSerializer(serializers.ModelSerializer):
             "mqtt_password",
             "mqtt_use_tls",
             "topics",
+            "entitlement",
         ]
         read_only_fields = ["api_key", "mqtt_username", "mqtt_password", "registration_status"]
 
@@ -94,6 +96,24 @@ class DeviceCredentialsSerializer(serializers.ModelSerializer):
             "status": f"devices/{obj.device_id}/status",
             "ota_status": f"devices/{obj.device_id}/ota/status",
         }
+
+    def get_entitlement(self, obj) -> dict:
+        return {
+            **obj.build_entitlement_payload(),
+            "token": obj.build_entitlement_token(),
+        }
+
+
+class DeviceEntitlementSerializer(serializers.Serializer):
+    """Signed subscription entitlement returned to ESP32 devices."""
+
+    device_id = serializers.CharField()
+    status = serializers.CharField()
+    valid_until = serializers.IntegerField()
+    grace_until = serializers.IntegerField()
+    version = serializers.IntegerField()
+    features = serializers.ListField(child=serializers.CharField())
+    token = serializers.CharField()
 
 
 class ScheduleNestedSerializer(serializers.ModelSerializer):
@@ -139,11 +159,33 @@ class DeviceSerializer(serializers.ModelSerializer):
             "firmware_version",
             "hw_version",
             "rtc_synced",
+            "subscription_status",
+            "subscription_expires_at",
+            "subscription_grace_until",
+            "subscription_is_active",
+            "entitlement_version",
+            "entitlement_state",
+            "entitlement_last_sync_at",
+            "entitlement_valid_until",
+            "entitlement_grace_until",
+            "entitlement_last_error",
             "last_seen",
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at", "last_seen"]
+        read_only_fields = [
+            "id",
+            "subscription_is_active",
+            "entitlement_version",
+            "entitlement_state",
+            "entitlement_last_sync_at",
+            "entitlement_valid_until",
+            "entitlement_grace_until",
+            "entitlement_last_error",
+            "created_at",
+            "updated_at",
+            "last_seen",
+        ]
 
 
 class DeviceListSerializer(serializers.ModelSerializer):
@@ -175,6 +217,16 @@ class DeviceListSerializer(serializers.ModelSerializer):
             "schedule_stale",
             "registration_status",
             "registered_at",
+            "subscription_status",
+            "subscription_expires_at",
+            "subscription_grace_until",
+            "subscription_is_active",
+            "entitlement_version",
+            "entitlement_state",
+            "entitlement_last_sync_at",
+            "entitlement_valid_until",
+            "entitlement_grace_until",
+            "entitlement_last_error",
             "last_seen",
             "rssi",
             "uptime_sec",
@@ -243,6 +295,16 @@ class DeviceDetailSerializer(serializers.ModelSerializer):
             "registration_status",
             "registered_at",
             "is_registered",
+            "subscription_status",
+            "subscription_expires_at",
+            "subscription_grace_until",
+            "subscription_is_active",
+            "entitlement_version",
+            "entitlement_state",
+            "entitlement_last_sync_at",
+            "entitlement_valid_until",
+            "entitlement_grace_until",
+            "entitlement_last_error",
         ]
         read_only_fields = [
             "id",
@@ -264,6 +326,13 @@ class DeviceDetailSerializer(serializers.ModelSerializer):
             "registration_status",
             "registered_at",
             "is_registered",
+            "subscription_is_active",
+            "entitlement_version",
+            "entitlement_state",
+            "entitlement_last_sync_at",
+            "entitlement_valid_until",
+            "entitlement_grace_until",
+            "entitlement_last_error",
         ]
 
     def get_rtc_battery_dead(self, obj) -> bool:
@@ -302,6 +371,36 @@ class DeviceCreateSerializer(serializers.ModelSerializer):
         if Device.objects.filter(device_id=value).exists():
             raise serializers.ValidationError(_("Device with this ID already exists"))
         return value
+
+
+class DeviceSubscriptionEventSerializer(serializers.ModelSerializer):
+    """Read-only audit entry for device subscription changes."""
+
+    actor_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = DeviceSubscriptionEvent
+        fields = [
+            "id",
+            "device",
+            "actor",
+            "actor_name",
+            "previous_status",
+            "new_status",
+            "previous_expires_at",
+            "new_expires_at",
+            "previous_grace_until",
+            "new_grace_until",
+            "note",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_actor_name(self, obj) -> str:
+        if not obj.actor:
+            return "System"
+        full_name = getattr(obj.actor, "full_name", "") or obj.actor.get_full_name()
+        return full_name or obj.actor.get_username()
 
 
 class DeviceBulkActionSerializer(serializers.Serializer):

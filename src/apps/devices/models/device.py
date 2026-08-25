@@ -14,6 +14,7 @@ WHY this design:
 
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from apps.shared.models.base import AbstractBaseModel
@@ -34,6 +35,26 @@ class RegistrationStatus(models.TextChoices):
     UNREGISTERED = "unregistered", _("Unregistered")  # New device, not yet claimed
     PENDING = "pending", _("Pending")  # Device requested registration
     REGISTERED = "registered", _("Registered")  # Device is claimed and active
+
+
+class SubscriptionStatus(models.TextChoices):
+    """Subscription state enforced by backend and offline firmware entitlement."""
+
+    ACTIVE = "active", _("Active")
+    PAST_DUE = "past_due", _("Past Due")
+    EXPIRED = "expired", _("Expired")
+    CANCELLED = "cancelled", _("Cancelled")
+
+
+class EntitlementState(models.TextChoices):
+    """Last entitlement state reported by firmware heartbeat."""
+
+    UNKNOWN = "unknown", _("Unknown")
+    ACTIVE = "active", _("Active")
+    GRACE = "grace", _("Grace")
+    EXPIRED = "expired", _("Expired")
+    INVALID_TIME = "invalid_time", _("Invalid Time")
+    NO_TOKEN = "no_token", _("No Token")
 
 
 class Device(AbstractBaseModel):
@@ -162,6 +183,63 @@ class Device(AbstractBaseModel):
         blank=True,
         verbose_name=_("Registered At"),
         help_text=_("When the device was registered/claimed"),
+    )
+
+    # Subscription / entitlement state.
+    #
+    # ESP32 stores a signed entitlement derived from these fields in NVS and
+    # enforces it offline using RTC time. Null expiry keeps existing deployed
+    # devices active until a real paid expiry date is assigned.
+    subscription_status = models.CharField(
+        max_length=20,
+        choices=SubscriptionStatus.choices,
+        default=SubscriptionStatus.ACTIVE,
+        verbose_name=_("Subscription Status"),
+        db_index=True,
+    )
+    subscription_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Subscription Expires At"),
+    )
+    subscription_grace_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Subscription Grace Until"),
+    )
+    entitlement_version = models.PositiveIntegerField(
+        default=1,
+        verbose_name=_("Entitlement Version"),
+        help_text=_("Bump when subscription entitlement changes so devices refresh their token."),
+    )
+    entitlement_state = models.CharField(
+        max_length=20,
+        choices=EntitlementState.choices,
+        default=EntitlementState.UNKNOWN,
+        verbose_name=_("Last Entitlement State"),
+        db_index=True,
+    )
+    entitlement_last_sync_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Entitlement Last Sync At"),
+        help_text=_("Last time firmware reported a successfully stored entitlement."),
+    )
+    entitlement_valid_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Reported Entitlement Valid Until"),
+    )
+    entitlement_grace_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("Reported Entitlement Grace Until"),
+    )
+    entitlement_last_error = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        verbose_name=_("Last Entitlement Error"),
     )
 
     # RTC Battery Health (updated by MQTT listener on rtc_drift alerts)
@@ -316,6 +394,50 @@ class Device(AbstractBaseModel):
     def is_registered(self) -> bool:
         """Check if device is registered"""
         return self.registration_status == RegistrationStatus.REGISTERED
+
+    @property
+    def subscription_is_active(self) -> bool:
+        """Return whether the device should be allowed to operate now."""
+        if self.subscription_status != SubscriptionStatus.ACTIVE:
+            return False
+        if self.subscription_expires_at is None:
+            return True
+        grace_until = self.subscription_grace_until or self.subscription_expires_at
+        return timezone.now() <= grace_until
+
+    def build_entitlement_payload(self) -> dict[str, object]:
+        """Build the compact entitlement payload consumed by ESP32 firmware."""
+        from datetime import timedelta
+
+        expires_at = self.subscription_expires_at or (timezone.now() + timedelta(days=3650))
+        grace_until = self.subscription_grace_until or expires_at
+        version = max(1, self.entitlement_version or 1)
+        return {
+            "device_id": self.device_id,
+            "status": self.subscription_status,
+            "valid_until": int(expires_at.timestamp()),
+            "grace_until": int(grace_until.timestamp()),
+            "version": version,
+            "features": ["schedule", "manual_ring", "local_ui"],
+        }
+
+    def build_entitlement_token(self) -> str:
+        """Return a signed entitlement token for offline firmware checks."""
+        import base64
+        import hashlib
+        import hmac
+        import json
+        import os
+
+        payload = self.build_entitlement_payload()
+        payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+        secret = os.getenv("ENTITLEMENT_SIGNING_SECRET") or settings.SECRET_KEY
+        signature = hmac.new(secret.encode(), payload_bytes, hashlib.sha256).digest()
+
+        def b64url(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+        return f"{b64url(payload_bytes)}.{b64url(signature)}"
 
     @property
     def cmd_topic(self) -> str:

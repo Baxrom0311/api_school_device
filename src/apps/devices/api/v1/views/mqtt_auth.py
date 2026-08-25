@@ -38,9 +38,18 @@ MQTT_AUTH_CACHE_TTL = 300  # 5 minutes
 
 
 def _verify_shared_secret(request) -> bool:
-    """Verify the shared secret header from EMQX. Fail-closed when not configured."""
+    """Verify the caller is an authorised MQTT broker.
+
+    Two modes:
+    - Localhost (127.0.0.1): trusted unconditionally — Mosquitto on same host.
+    - Remote: must supply X-MQTT-Auth-Secret header matching MQTT_AUTH_SECRET.
+    """
+    remote_addr = request.META.get("REMOTE_ADDR", "")
+    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    if remote_addr == "127.0.0.1" and not forwarded_for:
+        return True  # Mosquitto on same server — no header needed
     if not MQTT_AUTH_SECRET:
-        logger.warning("MQTT_AUTH_SECRET not configured — denying all MQTT auth requests")
+        logger.warning("MQTT_AUTH_SECRET not configured — denying remote MQTT auth requests")
         return False
     header = request.META.get("HTTP_X_MQTT_AUTH_SECRET", "")
     return hmac.compare_digest(header, MQTT_AUTH_SECRET)

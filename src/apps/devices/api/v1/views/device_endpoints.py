@@ -12,6 +12,7 @@ from rest_framework.views import APIView
 
 from apps.devices.api.v1.serializers.device import (
     DeviceAutoRegisterSerializer,
+    DeviceEntitlementSerializer,
 )
 from apps.devices.models import Device, Schedule
 from apps.devices.models.device import RegistrationStatus
@@ -87,15 +88,9 @@ class DeviceAutoRegisterView(APIView):
             device.save(update_fields=update_fields)
 
         if device.registration_status == RegistrationStatus.REGISTERED:
-            return Response(
-                {
-                    "status": "already_registered",
-                    "device_id": device_id,
-                    "api_key": device.api_key,
-                    "credentials": None,
-                    "message": "Use /device/activate/ with device_id to get credentials.",
-                }
-            )
+            # Device lost NVS (erased/replaced) — regenerate credentials and return them
+            # so the device can connect to MQTT without manual intervention.
+            return _credentials_response(device)
 
         return Response(
             {
@@ -200,6 +195,50 @@ class DeviceCredentialsView(APIView):
             )
 
         return _credentials_response(device)
+
+
+class DeviceEntitlementView(APIView):
+    """POST /api/v1/device/entitlement/ — get signed subscription entitlement.
+
+    ESP32 stores this token in NVS and enforces subscription expiry offline
+    using RTC time. Accepts api_key for provisioning flows or device_id for
+    already activated firmware.
+    """
+
+    permission_classes = [AllowAny]
+    throttle_classes = [AnonRateThrottle]
+
+    def post(self, request):
+        api_key = request.data.get("api_key")
+        device_id = request.data.get("device_id")
+
+        if not api_key and not device_id:
+            return Response(
+                {"detail": "api_key or device_id is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            if api_key:
+                device = Device.objects.get(api_key=api_key)
+            else:
+                device = Device.objects.get(device_id=_normalize_mac(device_id))
+        except Device.DoesNotExist:
+            return Response({"detail": "Device not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        if device.registration_status != RegistrationStatus.REGISTERED:
+            return Response(
+                {"detail": "Device is not registered."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        data = {
+            **device.build_entitlement_payload(),
+            "token": device.build_entitlement_token(),
+        }
+        serializer = DeviceEntitlementSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        return Response(serializer.data)
 
 
 class DeviceScheduleView(APIView):

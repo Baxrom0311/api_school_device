@@ -94,6 +94,30 @@ class TestMQTTHeartbeatHandler:
         assert device.free_heap == 32000
         assert device.last_seen is not None
 
+    def test_updates_entitlement_telemetry(self, mqtt_listener, device):
+        original_version = device.entitlement_version
+        msg = MagicMock()
+        msg.topic = f"devices/{device.device_id}/status"
+        msg.payload = json.dumps(
+            {
+                "entitlement_state": "grace",
+                "entitlement_version": 7,
+                "entitlement_valid_until": 1893456000,
+                "entitlement_grace_until": 1894060800,
+                "entitlement_last_sync": 1893450000,
+                "entitlement_error": "",
+            }
+        ).encode()
+
+        mqtt_listener._on_message(None, None, msg)
+
+        device.refresh_from_db()
+        assert device.entitlement_state == "grace"
+        assert device.entitlement_version == original_version
+        assert device.entitlement_valid_until is not None
+        assert device.entitlement_grace_until is not None
+        assert device.entitlement_last_sync_at is not None
+
     def test_reactivates_inactive_device(self, mqtt_listener, device):
         device.status = "inactive"
         device.save()

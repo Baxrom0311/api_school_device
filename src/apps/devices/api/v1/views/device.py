@@ -34,8 +34,9 @@ from apps.devices.api.v1.serializers.device import (
     DeviceRingSerializer,
     DeviceSerializer,
     DeviceStatsSerializer,
+    DeviceSubscriptionEventSerializer,
 )
-from apps.devices.models import Device
+from apps.devices.models import Device, DeviceSubscriptionEvent
 from apps.devices.models.device import RegistrationStatus
 from apps.devices.services import mqtt_publisher
 from apps.shared.permissions import IsSuperAdmin
@@ -63,7 +64,14 @@ class DeviceViewSet(viewsets.ModelViewSet):
     queryset = Device.objects.all()
     permission_classes = [IsSuperAdmin]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    filterset_fields = ["status", "firmware_version", "rtc_synced", "registration_status"]
+    filterset_fields = [
+        "status",
+        "firmware_version",
+        "rtc_synced",
+        "registration_status",
+        "subscription_status",
+        "entitlement_state",
+    ]
     search_fields = ["device_id", "school_name", "address"]
     ordering_fields = ["created_at", "school_name", "device_id"]
     ordering = ["-created_at"]
@@ -139,6 +147,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
             "status_poll",
             "ota_update",
             "ntp_sync",
+            "subscription_events",
         ]:
             return [IsSuperAdmin()]
         # Device owner actions (ring, restart) - authenticated + ownership check
@@ -164,6 +173,53 @@ class DeviceViewSet(viewsets.ModelViewSet):
             queryset = queryset.select_related("schedule", "target_firmware")
 
         return queryset
+
+    def perform_update(self, serializer):
+        """Persist device updates and audit manual subscription changes."""
+        subscription_fields = {
+            "subscription_status",
+            "subscription_expires_at",
+            "subscription_grace_until",
+        }
+        old = self.get_object()
+        old_values = {field: getattr(old, field) for field in subscription_fields}
+        device = serializer.save()
+
+        if not subscription_fields.intersection(serializer.validated_data):
+            return
+
+        changed = any(old_values[field] != getattr(device, field) for field in subscription_fields)
+        if not changed:
+            return
+
+        DeviceSubscriptionEvent.objects.create(
+            device=device,
+            actor=self.request.user if self.request.user.is_authenticated else None,
+            previous_status=old_values["subscription_status"],
+            new_status=device.subscription_status,
+            previous_expires_at=old_values["subscription_expires_at"],
+            new_expires_at=device.subscription_expires_at,
+            previous_grace_until=old_values["subscription_grace_until"],
+            new_grace_until=device.subscription_grace_until,
+            note="Admin subscription update",
+        )
+
+    @extend_schema(
+        summary="List subscription audit events for a device",
+        tags=["Devices", "Subscriptions"],
+        responses={200: DeviceSubscriptionEventSerializer(many=True)},
+    )
+    @action(detail=True, methods=["get"], url_path="subscription-events")
+    def subscription_events(self, request, pk=None):
+        """Return newest subscription changes for this device."""
+        device = self.get_object()
+        queryset = device.subscription_events.select_related("actor").all()
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            serializer = DeviceSubscriptionEventSerializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        serializer = DeviceSubscriptionEventSerializer(queryset, many=True)
+        return Response(serializer.data)
 
     @extend_schema(
         summary="Trigger OTA update for single device",

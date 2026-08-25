@@ -49,3 +49,25 @@ def invalidate_mqtt_cache_on_status_change(sender, instance: Device, **kwargs):
         if instance.mqtt_username:
             cache.delete(f"mqtt_auth:{instance.mqtt_username}")
             cache.delete(f"mqtt_acl:{instance.mqtt_username}")
+
+
+@receiver(pre_save, sender=Device)
+def bump_entitlement_version_on_subscription_change(sender, instance: Device, **kwargs):
+    """Force devices to refresh entitlement when subscription fields change."""
+    if not instance.pk:
+        return
+    try:
+        old = Device.objects.only(
+            "subscription_status",
+            "subscription_expires_at",
+            "subscription_grace_until",
+            "entitlement_version",
+        ).get(pk=instance.pk)
+    except Device.DoesNotExist:
+        return
+    if (
+        old.subscription_status != instance.subscription_status
+        or old.subscription_expires_at != instance.subscription_expires_at
+        or old.subscription_grace_until != instance.subscription_grace_until
+    ):
+        instance.entitlement_version = (old.entitlement_version or 0) + 1

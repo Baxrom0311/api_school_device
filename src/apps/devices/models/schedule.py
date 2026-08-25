@@ -122,15 +122,8 @@ class Schedule(AbstractBaseModel):
 
     @property
     def is_stale(self) -> bool:
-        """Schedule is stale if not synced in 7+ days."""
-        from datetime import timedelta
-
-        from django.utils import timezone
-
-        if not self.synced_at:
-            # Never synced — stale if created more than 7 days ago
-            return (timezone.now() - self.created_at) > timedelta(days=7)
-        return (timezone.now() - self.synced_at) > timedelta(days=7)
+        """Schedule is stale only if server has a newer version not yet synced to device."""
+        return self.sync_pending
 
     def validate_times(self) -> list[str]:
         """Validate and return list of errors"""
